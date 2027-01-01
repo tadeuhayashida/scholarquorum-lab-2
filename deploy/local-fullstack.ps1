@@ -13,12 +13,17 @@
 
 param(
   [string]$CoreDir = "..\scholarquorum-core",
-  [string]$WorkDir = "$env:TEMP\sq-local-stack",
+  [string]$WorkDir = "$env:LOCALAPPDATA\ScholarQuorum\local-stack",
   [string]$ChainId = "sq-local-01",
-  [int]$LabPort = 3000
+  [int]$LabPort = 3000,
+  [string]$TokenFile = ""
 )
 
 $ErrorActionPreference = "Stop"
+if (-not $env:GEMINI_API_KEY -and $TokenFile) {
+  if (-not (Test-Path $TokenFile)) { throw "TokenFile not found: $TokenFile" }
+  $env:GEMINI_API_KEY = (Get-Content -Raw -Path $TokenFile).Trim()
+}
 $labRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $sqd = Join-Path (Resolve-Path $CoreDir) "bin\sqd.exe"
 $py = Join-Path $labRoot "worker\.venv\Scripts\python.exe"
@@ -49,7 +54,15 @@ try {
     $procs += Start-Process -FilePath $sqd -ArgumentList @("start","--home","$WorkDir\testnet\node$i","--api-addr","127.0.0.1:$apiPort","--mcp-addr","127.0.0.1:$mcpPort") -PassThru -WindowStyle Hidden
   }
   $env:WORKER_AUTH_MODE = "none"
-  $env:FITS_CACHE_DIR = Join-Path $workerDir "data"
+  $defaultFitsDir = Join-Path $workerDir "data"
+  $fallbackFitsDir = Join-Path (Split-Path $labRoot -Parent) "scholarquorum-worker\data"
+  if (Test-Path (Join-Path $defaultFitsDir "kplr011904151-2009350155506_llc.fits")) {
+    $env:FITS_CACHE_DIR = $defaultFitsDir
+  } elseif (Test-Path (Join-Path $fallbackFitsDir "kplr011904151-2009350155506_llc.fits")) {
+    $env:FITS_CACHE_DIR = $fallbackFitsDir
+  } else {
+    $env:FITS_CACHE_DIR = $defaultFitsDir
+  }
   $procs += Start-Process -FilePath $py -WorkingDirectory $workerDir -ArgumentList @("-m","uvicorn","worker.server:app","--host","127.0.0.1","--port","8100") -PassThru -WindowStyle Hidden
   $env:ARTIFACT_STORE_DIR = "$WorkDir\primary"
   $procs += Start-Process -FilePath $py -WorkingDirectory $workerDir -ArgumentList @("-m","uvicorn","worker.artifact_server:app","--host","127.0.0.1","--port","8101") -PassThru -WindowStyle Hidden

@@ -126,7 +126,7 @@ export class WorkerClient {
     try {
       const headers = await this.buildAuthHeaders(clean);
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 3500);
+      const timer = setTimeout(() => controller.abort(), 15000);
       try {
         const res = await fetch(`${clean}/health`, {
           method: 'GET',

@@ -54,12 +54,17 @@ export function createApiRouter() {
     const coreConfigured = networks.length > 0;
     const coreReachable = networks.some((n) => n.reachable && n.verified);
 
-    const [workerHealth, replayHealth, primaryArtHealth, mirrorArtHealth] = await Promise.all([
-      workerClient.checkWorkerHealth(process.env.WORKER_BASE_URL?.trim()),
-      workerClient.checkWorkerHealth(process.env.REPLAY_WORKER_URL?.trim()),
+    const workerUrl = process.env.WORKER_BASE_URL?.trim();
+    const replayUrl = process.env.REPLAY_WORKER_URL?.trim();
+    const shareWorker = Boolean(workerUrl && replayUrl && workerUrl === replayUrl);
+
+    const [workerHealth, replayHealthInitial, primaryArtHealth, mirrorArtHealth] = await Promise.all([
+      workerClient.checkWorkerHealth(workerUrl),
+      shareWorker ? Promise.resolve(null) : workerClient.checkWorkerHealth(replayUrl),
       workerClient.checkArtifactStoreHealth(process.env.ARTIFACT_PRIMARY_URL?.trim()),
       workerClient.checkArtifactStoreHealth(process.env.ARTIFACT_MIRROR_URL?.trim()),
     ]);
+    const replayHealth = replayHealthInitial ?? workerHealth;
 
     let mode: HealthReport['mode'] = 'live';
     if (!geminiConfigured && !coreReachable && !workerHealth.reachable) {
