@@ -1,0 +1,6 @@
+{
+  "name": "ScholarQuorum Lab",
+  "description": "Verifiable scientific investigation workbench where isolated Gemini research agents discover, reuse, challenge, and correct Kepler-10 b results on scholarquorum-core with declarative Astropy worker jobs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

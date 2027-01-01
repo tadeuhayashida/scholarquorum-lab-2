@@ -1,0 +1,17 @@
+ScholarQuorum Lab (Agent & Worker Studio)
+Copyright 2027 ScholarQuorum Contributors
+
+This product includes original software and documentation licensed under the
+Apache License, Version 2.0.
+
+Third-Party & Scientific Data Attributions (separate from Apache-2.0):
+- CometBFT v0.40.1 (external scholarquorum-core dependency), Apache-2.0.
+- Astropy 8.0.3 / NumPy 2.6.0 (external private worker runtime), BSD-3-Clause.
+- NASA Kepler Mission Data (KIC 11904151, Q3 DR25 long cadence,
+  kplr011904151-2009350155506_llc.fits) obtained from the Mikulski Archive for
+  Space Telescopes (MAST) and STScI public AWS S3 mirror.
+- Discovery paper: Batalha, N. M., et al. (2011), "Kepler's First Rocky Planet:
+  Kepler-10b", ApJ 729(1), 27, DOI 10.1088/0004-637X/729/1/27,
+  arXiv:1102.0605v1 (2011-02-03).
+- Runtime AI SDK: @google/genai (Apache-2.0), calling configured server-side
+  Gemini models (default: gemini-3.5-flash-lite).
