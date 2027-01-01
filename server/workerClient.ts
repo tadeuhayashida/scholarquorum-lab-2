@@ -33,6 +33,34 @@ export interface VerifiedArtifactRead {
   failures: string[];
 }
 
+async function fetchGcpAccessToken(): Promise<string> {
+  const metaUrl =
+    'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token';
+  const res = await fetch(metaUrl, {
+    headers: { 'Metadata-Flavor': 'Google' },
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch GCP access token from metadata server (HTTP ${res.status}).`);
+  }
+  const json = (await res.json()) as { access_token?: string };
+  if (!json.access_token) {
+    throw new Error('Metadata server response missing access_token.');
+  }
+  return json.access_token;
+}
+
+function parseGcsBucketUrl(baseUrl: string): string | null {
+  try {
+    const u = new URL(baseUrl);
+    if (u.protocol !== 'https:' || u.hostname !== 'storage.googleapis.com') return null;
+    const seg = u.pathname.replace(/^\/+|\/+$/g, '').split('/')[0];
+    if (!seg || !/^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$/.test(seg)) return null;
+    return seg;
+  } catch {
+    return null;
+  }
+}
+
 async function fetchOidcToken(audience: string): Promise<string> {
   // Cloud Run metadata server endpoint for audience-bound OIDC ID tokens.
   const metaUrl = `http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity?audience=${encodeURIComponent(
@@ -306,6 +334,30 @@ export class WorkerClient {
 
     const putOne = async (label: 'primary' | 'mirror', baseUrl: string): Promise<boolean> => {
       try {
+        const gcsBucket = parseGcsBucketUrl(baseUrl);
+        if (gcsBucket) {
+          const token = await fetchGcpAccessToken();
+          const uploadUrl = `https://storage.googleapis.com/upload/storage/v1/b/${encodeURIComponent(
+            gcsBucket
+          )}/o?uploadType=media&name=${encodeURIComponent(
+            `sha256/${digest}`
+          )}&ifGenerationMatch=0`;
+          const res = await fetch(uploadUrl, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/octet-stream',
+            },
+            body: new Uint8Array(data),
+            redirect: 'error',
+          });
+          // 412 Precondition Failed with ifGenerationMatch=0 means the immutable object already exists.
+          if (res.ok || res.status === 412) {
+            return true;
+          }
+          failures.push(`${label} GCS upload returned HTTP ${res.status}.`);
+          return false;
+        }
         const res = await fetch(`${baseUrl}/sha256/${digest}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/octet-stream' },
@@ -413,6 +465,38 @@ export class WorkerClient {
     }
     const clean = baseUrl.replace(/\/+$/, '');
     try {
+      const gcsBucket = parseGcsBucketUrl(clean);
+      if (gcsBucket) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 3500);
+        try {
+          let headers: Record<string, string> = {};
+          try {
+            const token = await fetchGcpAccessToken();
+            headers = { Authorization: `Bearer ${token}` };
+          } catch {
+            // Fall back to unauthenticated bucket check when not running on GCP metadata.
+          }
+          const res = await fetch(
+            `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(gcsBucket)}`,
+            {
+              method: 'GET',
+              headers,
+              redirect: 'error',
+              signal: controller.signal,
+            }
+          );
+          return {
+            configured: true,
+            reachable: res.ok,
+            detail: res.ok
+              ? `Connected GCS bucket (${gcsBucket}).`
+              : `HTTP ${res.status} checking GCS bucket (${gcsBucket}).`,
+          };
+        } finally {
+          clearTimeout(timer);
+        }
+      }
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 3000);
       try {

@@ -103,24 +103,46 @@ export function loadConfiguredNetworks(): RawNetworkEntry[] {
   return [];
 }
 
-export function isPrivateOrReservedIp(ip: string): boolean {
+function isRfc1918Ipv4(ip: string): boolean {
+  const clean = ip.replace(/^::ffff:/i, '');
+  if (!net.isIPv4(clean)) return false;
+  const [a, b] = clean.split('.').map(Number);
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
+export function isAlwaysBlockedIp(ip: string): boolean {
   const clean = ip.replace(/^::ffff:/i, '');
   if (net.isIPv4(clean)) {
-    const parts = clean.split('.').map(Number);
-    const [a, b] = parts;
-    if (a === 0 || a === 10 || a === 127) return true;
+    const [a, b] = clean.split('.').map(Number);
+    if (a === 0 || a === 127) return true;
     if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
     if (a >= 224) return true;
     return false;
   }
   if (net.isIPv6(ip)) {
     const lower = ip.toLowerCase();
     if (lower === '::1' || lower === '::') return true;
-    if (lower.startsWith('fc') || lower.startsWith('fd')) return true;
     if (lower.startsWith('fe80:')) return true;
+    return false;
+  }
+  return true;
+}
+
+export function isPrivateOrReservedIp(ip: string): boolean {
+  if (isAlwaysBlockedIp(ip)) return true;
+  if (isRfc1918Ipv4(ip)) return true;
+  const clean = ip.replace(/^::ffff:/i, '');
+  if (net.isIPv4(clean)) {
+    const [a, b] = clean.split('.').map(Number);
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    const lower = ip.toLowerCase();
+    if (lower.startsWith('fc') || lower.startsWith('fd')) return true;
     return false;
   }
   return true;
@@ -155,9 +177,10 @@ export function validateUrlForSsrf(
   }
 
   const hostname = parsed.hostname.toLowerCase();
+  const explicitlyAllowlisted = Boolean(options.allowlistOrigins?.has(parsed.origin));
 
   if (options.hostedDemo) {
-    if (options.allowlistOrigins && !options.allowlistOrigins.has(parsed.origin)) {
+    if (options.allowlistOrigins && !explicitlyAllowlisted) {
       return {
         allowed: false,
         reason: `Origin "${parsed.origin}" is not in the server-configured allowlist.`,
@@ -169,11 +192,20 @@ export function validateUrlForSsrf(
         reason: `Host "${hostname}" is blocked in hosted demo mode.`,
       };
     }
-    if (net.isIP(hostname) && isPrivateOrReservedIp(hostname)) {
-      return {
-        allowed: false,
-        reason: `Private/reserved IP "${hostname}" is blocked in hosted demo mode.`,
-      };
+    if (net.isIP(hostname)) {
+      if (isAlwaysBlockedIp(hostname)) {
+        return {
+          allowed: false,
+          reason: `Private/reserved IP "${hostname}" is blocked in hosted demo mode.`,
+        };
+      }
+      // Permit server-configured RFC-1918 VPC origins (e.g. Direct VPC egress to Core) only when explicitly allowlisted.
+      if (isPrivateOrReservedIp(hostname) && !(explicitlyAllowlisted && isRfc1918Ipv4(hostname))) {
+        return {
+          allowed: false,
+          reason: `Private/reserved IP "${hostname}" is blocked in hosted demo mode.`,
+        };
+      }
     }
   } else if (!options.allowLoopbackInDev) {
     if (net.isIP(hostname) && isPrivateOrReservedIp(hostname)) {
@@ -184,20 +216,29 @@ export function validateUrlForSsrf(
   return { allowed: true, url: parsed };
 }
 
-export async function assertSafeResolvedHost(url: URL, hostedDemo: boolean): Promise<void> {
+export async function assertSafeResolvedHost(
+  url: URL,
+  hostedDemo: boolean,
+  allowlistOrigins?: Set<string>
+): Promise<void> {
   if (!hostedDemo) return;
   const hostname = url.hostname.toLowerCase();
-  if (net.isIP(hostname)) {
-    if (isPrivateOrReservedIp(hostname)) {
-      throw new Error(`Blocked private/reserved IP address: ${hostname}`);
+  const explicitlyAllowlisted = Boolean(allowlistOrigins?.has(url.origin));
+  const checkIp = (ip: string) => {
+    if (isAlwaysBlockedIp(ip)) {
+      throw new Error(`Blocked private/reserved IP address: ${ip}`);
     }
+    if (isPrivateOrReservedIp(ip) && !(explicitlyAllowlisted && isRfc1918Ipv4(ip))) {
+      throw new Error(`Host "${hostname}" resolved to blocked private/reserved IP ${ip}.`);
+    }
+  };
+  if (net.isIP(hostname)) {
+    checkIp(hostname);
     return;
   }
   const records = await dns.lookup(hostname, { all: true });
   for (const r of records) {
-    if (isPrivateOrReservedIp(r.address)) {
-      throw new Error(`Host "${hostname}" resolved to blocked private/reserved IP ${r.address}.`);
-    }
+    checkIp(r.address);
   }
 }
 

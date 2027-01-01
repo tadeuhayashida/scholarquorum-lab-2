@@ -40,7 +40,7 @@ async function safeFetch(
   if (!check.allowed || !check.url) {
     throw new Error(`Blocked Core URL: ${check.reason ?? 'disallowed target'}`);
   }
-  await assertSafeResolvedHost(check.url, hostedDemo);
+  await assertSafeResolvedHost(check.url, hostedDemo, hostedDemo ? allowlistOrigins : undefined);
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);

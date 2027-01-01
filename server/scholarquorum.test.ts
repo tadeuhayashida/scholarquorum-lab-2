@@ -264,6 +264,22 @@ test('SSRF guard blocks non-allowlisted URLs and private/metadata IPs in HOSTED_
     }).allowed,
     false
   );
+  // Allowlisted RFC-1918 VPC origin (Direct VPC egress to Core) is permitted; metadata is never permitted.
+  const vpcAllow = new Set(['http://10.42.0.2:8080', 'http://169.254.169.254']);
+  assert.equal(
+    validateUrlForSsrf('http://10.42.0.2:8080/v1/status', {
+      hostedDemo: true,
+      allowlistOrigins: vpcAllow,
+    }).allowed,
+    true
+  );
+  assert.equal(
+    validateUrlForSsrf('http://169.254.169.254/computeMetadata/v1/', {
+      hostedDemo: true,
+      allowlistOrigins: vpcAllow,
+    }).allowed,
+    false
+  );
 });
 
 test('CoreClient.findRuns parses { height, items } returned by scholarquorum-core', async () => {
