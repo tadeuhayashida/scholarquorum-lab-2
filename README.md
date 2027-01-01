@@ -34,6 +34,11 @@ Copy `.env.example` to `.env` for local self-hosted development or configure ser
 - `HOSTED_DEMO` (`true` enforces SSRF allowlist & blocks private/loopback IPs and redirects).
 - `MAX_INVESTIGATION_GEMINI_CALLS` (default `8`), `PROJECT_SOFT_CAP_USD` (`35`), `PROJECT_HARD_CAP_USD` (`40`).
 
+## Live Demo Deployment
+
+- **Public App (anonymous access, zero login wall):** <https://sq-lab-sj6ep2rqma-uc.a.run.app>
+- **Measured hosted run (`inv-3cdd0238`, 2027-01-01):** `gemini-3.5-flash-lite`, `3/8` calls (`809` in / `201` out, `$0.000161` USD), `12.6 s` end-to-end across Cloud Run + private OIDC worker + 4-VM CometBFT `v0.40.1` + GCS Primary/Mirror, `88.89%` grid evaluations reused by Agent B, independent replay matched all `45,001` bins (`maxAbsDiff: 0`, peak `8375`), `sqd export` + `sqd verify` passed (`verified_height: 212`, `accepted_events: 7`).
+
 ## Companion blockchain
 
 - **`scholarquorum-core` (Go + CometBFT v0.40.1, zero economic layer):** [github.com/tadeuhayashida/scholarquorum-core](https://github.com/tadeuhayashida/scholarquorum-core)
