@@ -1,0 +1,17 @@
+ScholarQuorum Worker (scholarquorum-worker)
+Copyright 2027 ScholarQuorum Contributors
+
+Original code and documentation in this package are licensed under the
+Apache License, Version 2.0 (see ../scholarquorum-core/LICENSE or
+https://www.apache.org/licenses/LICENSE-2.0).
+
+Third-party software dependencies:
+- Astropy 8.0.3 (BSD-3-Clause): https://www.astropy.org/
+- NumPy 2.6.0 (BSD-3-Clause): https://numpy.org/
+- FastAPI / Starlette / Uvicorn (MIT / BSD-3-Clause)
+
+Scientific data & publication attribution (separate from Apache-2.0):
+- NASA Kepler Mission data (KIC 11904151, Q3, DR25 long cadence) obtained from
+  the Mikulski Archive for Space Telescopes (MAST) and STScI public AWS S3 mirror.
+- Batalha, N. M., et al. (2011), "Kepler's First Rocky Planet: Kepler-10b",
+  ApJ 729, 27 (doi:10.1088/0004-637X/729/1/27, arXiv:1102.0605v1).

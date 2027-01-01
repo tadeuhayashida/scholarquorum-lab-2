@@ -6,3 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
+.scholarquorum-data/
+worker/.venv/
+worker/data/
+**/__pycache__/
+.pytest_cache/

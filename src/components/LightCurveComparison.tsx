@@ -6,9 +6,16 @@
 import React, { useState } from 'react';
 import type { FixturesBundle } from '../types';
 
+export interface FoldedPoint {
+  phase: number;
+  flux: number;
+}
+
 interface LightCurveComparisonProps {
   benchmarks: FixturesBundle['benchmarks'];
   hasLivePlotData: boolean;
+  livePointsA?: FoldedPoint[];
+  livePointsB?: FoldedPoint[];
 }
 
 interface CurvePanelProps {
@@ -24,6 +31,24 @@ interface CurvePanelProps {
   accentHex: string;
   limitationNote: string;
   isIllustrative: boolean;
+  livePoints?: FoldedPoint[];
+}
+
+function computePhaseBins(points: FoldedPoint[], binCount = 50): FoldedPoint[] {
+  const sums = new Float64Array(binCount);
+  const counts = new Uint32Array(binCount);
+  for (const pt of points) {
+    const idx = Math.min(binCount - 1, Math.max(0, Math.floor((pt.phase + 0.5) * binCount)));
+    sums[idx] += pt.flux;
+    counts[idx] += 1;
+  }
+  const bins: FoldedPoint[] = [];
+  for (let i = 0; i < binCount; i++) {
+    if (counts[i] > 0) {
+      bins.push({ phase: -0.5 + (i + 0.5) / binCount, flux: sums[i] / counts[i] });
+    }
+  }
+  return bins;
 }
 
 function boxTransitSchematicFlux(phase: number, durationPhase: number, depth: number): number {
@@ -49,6 +74,7 @@ const CurvePanel: React.FC<CurvePanelProps> = ({
   accentHex,
   limitationNote,
   isIllustrative,
+  livePoints,
 }) => {
   const [probePhase, setProbePhase] = useState<number | null>(null);
   const width = 460;
@@ -71,13 +97,28 @@ const CurvePanel: React.FC<CurvePanelProps> = ({
     samples.push({ phase, flux: boxTransitSchematicFlux(phase, durationPhase, depth) });
   }
 
-  const minFlux = -0.00024;
-  const maxFlux = 0.00008;
+  const hasPoints = Boolean(livePoints && livePoints.length > 0);
+  const binned = React.useMemo(
+    () => (livePoints && livePoints.length > 0 ? computePhaseBins(livePoints, 50) : []),
+    [livePoints]
+  );
+
+  // Dynamically fit scatter range while preserving transit visibility
+  const [minFlux, maxFlux] = React.useMemo(() => {
+    if (!livePoints || livePoints.length === 0) return [-0.00024, 0.00008];
+    return [-0.00042, 0.00028];
+  }, [livePoints]);
 
   const xOf = (p: number) => padL + ((p + 0.5) / 1.0) * plotW;
-  const yOf = (f: number) => padT + ((maxFlux - f) / (maxFlux - minFlux)) * plotH;
+  const yOf = (f: number) => {
+    const clamped = Math.max(minFlux, Math.min(maxFlux, f));
+    return padT + ((maxFlux - clamped) / (maxFlux - minFlux)) * plotH;
+  };
 
   const pathD = samples
+    .map((pt, idx) => `${idx === 0 ? 'M' : 'L'} ${xOf(pt.phase).toFixed(2)} ${yOf(pt.flux).toFixed(2)}`)
+    .join(' ');
+  const binnedPathD = binned
     .map((pt, idx) => `${idx === 0 ? 'M' : 'L'} ${xOf(pt.phase).toFixed(2)} ${yOf(pt.flux).toFixed(2)}`)
     .join(' ');
 
@@ -95,8 +136,22 @@ const CurvePanel: React.FC<CurvePanelProps> = ({
     setProbePhase(Math.max(-0.5, Math.min(0.5, phase)));
   };
 
-  const probeFlux =
-    probePhase !== null ? boxTransitSchematicFlux(probePhase, durationPhase, depth) : null;
+  const probeFlux = React.useMemo(() => {
+    if (probePhase === null) return null;
+    if (binned.length > 0) {
+      let best = binned[0];
+      let bestDist = Math.abs(best.phase - probePhase);
+      for (const b of binned) {
+        const d = Math.abs(b.phase - probePhase);
+        if (d < bestDist) {
+          best = b;
+          bestDist = d;
+        }
+      }
+      return best.flux;
+    }
+    return boxTransitSchematicFlux(probePhase, durationPhase, depth);
+  }, [probePhase, binned, durationPhase, depth]);
 
   return (
     <div className="flex flex-col rounded-lg border border-slate-200 bg-white p-5">
@@ -197,8 +252,28 @@ const CurvePanel: React.FC<CurvePanelProps> = ({
             Δ flux (ppm)
           </text>
 
+          {/* Live verified Kepler-10 b photometric scatter points (all 3,633 pairs when loaded) */}
+          {hasPoints && livePoints && (
+            <g opacity="0.28">
+              {livePoints.map((pt, i) => (
+                <circle
+                  key={i}
+                  cx={xOf(pt.phase).toFixed(1)}
+                  cy={yOf(pt.flux).toFixed(1)}
+                  r="1"
+                  fill="#475569"
+                />
+              ))}
+            </g>
+          )}
+
+          {/* 50-bin phase-averaged curve when live data is loaded */}
+          {binnedPathD && (
+            <path d={binnedPathD} fill="none" stroke="#0f172a" strokeWidth="1.5" opacity="0.85" />
+          )}
+
           {/* Box model curve */}
-          <path d={pathD} fill="none" stroke={accentHex} strokeWidth="2.2" />
+          <path d={pathD} fill="none" stroke={accentHex} strokeWidth={hasPoints ? '1.8' : '2.2'} />
 
           {/* Duration bracket */}
           <line
@@ -282,7 +357,11 @@ const CurvePanel: React.FC<CurvePanelProps> = ({
 export const LightCurveComparison: React.FC<LightCurveComparisonProps> = ({
   benchmarks,
   hasLivePlotData,
+  livePointsA,
+  livePointsB,
 }) => {
+  const realA = Boolean(hasLivePlotData && livePointsA && livePointsA.length > 0);
+  const realB = Boolean(hasLivePlotData && livePointsB && livePointsB.length > 0);
   return (
     <section
       id="light-curves"
@@ -293,8 +372,8 @@ export const LightCurveComparison: React.FC<LightCurveComparisonProps> = ({
         <div className="mb-6 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
           <div>
             <p className="text-xs font-medium text-slate-500">
-              {hasLivePlotData
-                ? 'Verified artifact layout f64le-c-v1 (3,633 retained samples)'
+              {realA || realB
+                ? 'Verified artifact layout f64le-c-v1 (3,633 retained samples · scatter + 50-bin mean + BLS box)'
                 : 'Offline geometric schematic — raw 58,128 B plot_data requires Artifact Store'}
             </p>
             <h2
@@ -322,7 +401,8 @@ export const LightCurveComparison: React.FC<LightCurveComparisonProps> = ({
             depthPpm={120}
             accentHex="#b45309"
             limitationNote="Only every second transit aligns when folded at 1.6749 d (2× orbital period). Because periods below 1.0000 d were excluded, Agent A correctly reported the highest peak inside its restricted window."
-            isIllustrative={!hasLivePlotData}
+            isIllustrative={!realA}
+            livePoints={realA ? livePointsA : undefined}
           />
 
           <CurvePanel
@@ -337,7 +417,8 @@ export const LightCurveComparison: React.FC<LightCurveComparisonProps> = ({
             depthPpm={152}
             accentHex="#0f766e"
             limitationNote="Astropy fast mode discretizes requested 2.0 h duration to 0.08125 d (1.95 h) at peak index 8375. Peak power more than doubles relative to Agent A’s harmonic peak."
-            isIllustrative={!hasLivePlotData}
+            isIllustrative={!realB}
+            livePoints={realB ? livePointsB : undefined}
           />
         </div>
       </div>

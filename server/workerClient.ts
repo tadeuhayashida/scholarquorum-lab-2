@@ -165,6 +165,10 @@ export class WorkerClient {
       validation.manifest.limits.timeout_seconds * 1000
     );
 
+    const inputs: Record<string, string> = {};
+    if (extraPayload?.series_base64) inputs.series_b64 = extraPayload.series_base64;
+    if (extraPayload?.prior_scores_base64) inputs.prior_scores_b64 = extraPayload.prior_scores_base64;
+
     let res: Response;
     try {
       res = await fetch(ssrf.url.toString(), {
@@ -173,7 +177,7 @@ export class WorkerClient {
         redirect: 'error',
         body: JSON.stringify({
           manifest: validation.manifest,
-          ...(extraPayload ?? {}),
+          ...(Object.keys(inputs).length > 0 ? { inputs } : {}),
         }),
         signal: controller.signal,
       });
@@ -186,10 +190,71 @@ export class WorkerClient {
       throw new Error(`Worker POST /v1/jobs failed (${res.status}): ${errText}`);
     }
 
-    const job = (await res.json()) as WorkerJobResponse;
-    if (!Array.isArray(job.artifacts) || job.artifacts.length === 0) {
+    const rawJob = (await res.json()) as {
+      job_id?: string;
+      operation: WorkerManifest['operation'];
+      compat_sha256: string;
+      duration_ms?: number;
+      timings?: { bls_seconds?: number; total_seconds?: number };
+      artifacts?:
+        | Array<{
+            role: WorkerArtifactPayload['role'];
+            bytes: number;
+            sha256: string;
+            base64?: string;
+            content_b64?: string;
+          }>
+        | Record<
+            string,
+            {
+              role?: WorkerArtifactPayload['role'];
+              bytes: number;
+              sha256: string;
+              base64?: string;
+              content_b64?: string;
+            }
+          >;
+      details?: Record<string, unknown>;
+    };
+
+    const rawArtifacts: WorkerArtifactPayload[] = [];
+    if (Array.isArray(rawJob.artifacts)) {
+      for (const art of rawJob.artifacts) {
+        const b64 = art.base64 ?? art.content_b64 ?? '';
+        rawArtifacts.push({
+          role: art.role,
+          bytes: art.bytes,
+          sha256: art.sha256,
+          base64: b64,
+        });
+      }
+    } else if (rawJob.artifacts && typeof rawJob.artifacts === 'object') {
+      for (const [key, art] of Object.entries(rawJob.artifacts)) {
+        const b64 = art.base64 ?? art.content_b64 ?? '';
+        rawArtifacts.push({
+          role: (art.role ?? key) as WorkerArtifactPayload['role'],
+          bytes: art.bytes,
+          sha256: art.sha256,
+          base64: b64,
+        });
+      }
+    }
+
+    if (rawArtifacts.length === 0) {
       throw new Error('Worker returned zero artifacts.');
     }
+
+    const job: WorkerJobResponse = {
+      job_id: rawJob.job_id || 'worker-job',
+      operation: rawJob.operation,
+      compat_sha256: rawJob.compat_sha256,
+      duration_ms:
+        typeof rawJob.duration_ms === 'number'
+          ? rawJob.duration_ms
+          : Math.round((rawJob.timings?.bls_seconds ?? 0) * 1000),
+      artifacts: rawArtifacts,
+      details: rawJob.details,
+    };
 
     let totalBytes = 0;
     const decoded = new Map<string, Buffer>();
@@ -216,6 +281,53 @@ export class WorkerClient {
     }
 
     return { response: job, decodedArtifacts: decoded };
+  }
+
+  /**
+   * Stores a content-addressed artifact to configured Primary and Mirror stores
+   * via PUT /sha256/{digest}, verifying digest locally first.
+   */
+  async storeArtifact(
+    digest: string,
+    data: Buffer
+  ): Promise<{ primaryOk: boolean; mirrorOk: boolean; failures: string[] }> {
+    if (!/^[0-9a-f]{64}$/.test(digest)) {
+      throw new Error('Artifact digest must be a 64-character lowercase hex SHA-256 string.');
+    }
+    const actual = sha256Hex(data);
+    if (actual !== digest) {
+      throw new Error(`Refusing to store artifact: expected SHA-256 ${digest}, got ${actual}.`);
+    }
+    const primaryBase = process.env.ARTIFACT_PRIMARY_URL?.trim()?.replace(/\/+$/, '');
+    const mirrorBase = process.env.ARTIFACT_MIRROR_URL?.trim()?.replace(/\/+$/, '');
+    const failures: string[] = [];
+    let primaryOk = false;
+    let mirrorOk = false;
+
+    const putOne = async (label: 'primary' | 'mirror', baseUrl: string): Promise<boolean> => {
+      try {
+        const res = await fetch(`${baseUrl}/sha256/${digest}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: new Uint8Array(data),
+          redirect: 'error',
+        });
+        if (!res.ok) {
+          failures.push(`${label} PUT returned HTTP ${res.status}.`);
+          return false;
+        }
+        return true;
+      } catch (err) {
+        failures.push(
+          `${label} PUT failed: ${err instanceof Error ? err.message : 'unknown error'}.`
+        );
+        return false;
+      }
+    };
+
+    if (primaryBase) primaryOk = await putOne('primary', primaryBase);
+    if (mirrorBase) mirrorOk = await putOne('mirror', mirrorBase);
+    return { primaryOk, mirrorOk, failures };
   }
 
   /**

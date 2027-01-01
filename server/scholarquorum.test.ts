@@ -5,6 +5,9 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
+import { CoreClient } from './coreClient';
+import { WorkerClient } from './workerClient';
 import {
   canonicalizeJCS,
   computeEventId,
@@ -261,4 +264,211 @@ test('SSRF guard blocks non-allowlisted URLs and private/metadata IPs in HOSTED_
     }).allowed,
     false
   );
+});
+
+test('CoreClient.findRuns parses { height, items } returned by scholarquorum-core', async () => {
+  const server = http.createServer((req, res) => {
+    if (req.url?.startsWith('/v1/runs')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          height: '3',
+          items: [
+            {
+              event: RUN_A_EVENT_FIXTURE,
+              receipt: {
+                network: { chain_id: 'sq-demo-20270107-01', genesis_sha256: REFERENCE_GENESIS_SHA256 },
+                event_id: REFERENCE_RUN_A_EVENT_ID,
+                tx_hash: REFERENCE_RUN_A_TX_HASH,
+                request_id: 'case-0001-A-run',
+                height: '3',
+                block_id: { hash: 'a'.repeat(64), parts: { total: 1, hash: 'b'.repeat(64) } },
+                event_index: 0,
+                application: { accepted: true, code: 0 },
+                inclusion: { status: 'committed', committed: true },
+                proofs: { block: '/v1/exports/blocks/3', commit: '/v1/exports/commits/3', execution: '/v1/exports/results/3' },
+              },
+            },
+          ],
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const prevHosted = process.env.HOSTED_DEMO;
+  process.env.HOSTED_DEMO = 'false';
+  try {
+    const client = new CoreClient();
+    const res = await client.findRuns(
+      {
+        id: 'test',
+        label: 'Test Core',
+        base_url: `http://127.0.0.1:${addr.port}`,
+        chain_id: 'sq-demo-20270107-01',
+        genesis_sha256: REFERENCE_GENESIS_SHA256,
+      },
+      { compat_sha256: REFERENCE_COMPAT_SHA256, lo: 5000, hi: 50000 }
+    );
+    assert.equal(res.runs.length, 1);
+    assert.equal(res.runs[0].event.event_id, REFERENCE_RUN_A_EVENT_ID);
+  } finally {
+    if (prevHosted === undefined) delete process.env.HOSTED_DEMO;
+    else process.env.HOSTED_DEMO = prevHosted;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('WorkerClient normalizes object-map content_b64 artifacts and verifies digests', async () => {
+  const scoresBuf = Buffer.from(new Float64Array([1.0, 2.0, 3.0]).buffer);
+  const scoresSha = sha256Hex(scoresBuf);
+  let capturedBody: Record<string, unknown> | null = null;
+
+  const server = http.createServer((req, res) => {
+    if (req.url === '/v1/jobs' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk;
+      });
+      req.on('end', () => {
+        capturedBody = JSON.parse(body) as Record<string, unknown>;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'ok',
+            operation: 'extend_grid',
+            compat_sha256: REFERENCE_COMPAT_SHA256,
+            timings: { bls_seconds: 0.0895, total_seconds: 0.1 },
+            artifacts: {
+              scores: {
+                role: 'scores',
+                bytes: scoresBuf.byteLength,
+                sha256: scoresSha,
+                content_b64: scoresBuf.toString('base64'),
+              },
+            },
+          })
+        );
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const prevAuth = process.env.WORKER_AUTH_MODE;
+  const prevHosted = process.env.HOSTED_DEMO;
+  process.env.WORKER_AUTH_MODE = 'none';
+  process.env.HOSTED_DEMO = 'false';
+  try {
+    const client = new WorkerClient();
+    const { response, decodedArtifacts } = await client.dispatchJob(
+      `http://127.0.0.1:${addr.port}`,
+      {
+        version: 1,
+        template: 'kepler-bls-v1',
+        operation: 'extend_grid',
+        input: 'verified-series',
+        reuse: 'verified-restricted-run',
+        grid: { first: 5000, last: 9999, scale: 10000 },
+        limits: { timeout_seconds: 30, max_output_bytes: 2_000_000 },
+      },
+      { series_base64: Buffer.from('abc').toString('base64') }
+    );
+    assert.ok(capturedBody && 'inputs' in capturedBody);
+    assert.equal(response.duration_ms, 90);
+    assert.equal(response.artifacts.length, 1);
+    assert.equal(decodedArtifacts.get('scores')?.byteLength, scoresBuf.byteLength);
+  } finally {
+    if (prevAuth === undefined) delete process.env.WORKER_AUTH_MODE;
+    else process.env.WORKER_AUTH_MODE = prevAuth;
+    if (prevHosted === undefined) delete process.env.HOSTED_DEMO;
+    else process.env.HOSTED_DEMO = prevHosted;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('WorkerClient storeArtifact and readVerifiedArtifact recover from 1-byte Primary corruption via Mirror', async () => {
+  const payload = Buffer.from('ScholarQuorum-mirror-recovery-test-bytes');
+  const digest = sha256Hex(payload);
+  const primaryStore = new Map<string, Buffer>();
+  const mirrorStore = new Map<string, Buffer>();
+
+  const makeStoreServer = (storeMap: Map<string, Buffer>) =>
+    http.createServer((req, res) => {
+      const m = req.url?.match(/^\/sha256\/([0-9a-f]{64})$/);
+      if (!m) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const key = m[1];
+      if (req.method === 'PUT') {
+        const chunks: Buffer[] = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          storeMap.set(key, Buffer.concat(chunks));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ digest: key }));
+        });
+        return;
+      }
+      if (req.method === 'GET') {
+        const data = storeMap.get(key);
+        if (!data) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end(data);
+        return;
+      }
+      res.writeHead(405);
+      res.end();
+    });
+
+  const s1 = makeStoreServer(primaryStore);
+  const s2 = makeStoreServer(mirrorStore);
+  await Promise.all([
+    new Promise<void>((r) => s1.listen(0, '127.0.0.1', r)),
+    new Promise<void>((r) => s2.listen(0, '127.0.0.1', r)),
+  ]);
+  const p1 = (s1.address() as { port: number }).port;
+  const p2 = (s2.address() as { port: number }).port;
+  const prevPrimary = process.env.ARTIFACT_PRIMARY_URL;
+  const prevMirror = process.env.ARTIFACT_MIRROR_URL;
+  process.env.ARTIFACT_PRIMARY_URL = `http://127.0.0.1:${p1}`;
+  process.env.ARTIFACT_MIRROR_URL = `http://127.0.0.1:${p2}`;
+  try {
+    const client = new WorkerClient();
+    const putRes = await client.storeArtifact(digest, payload);
+    assert.equal(putRes.primaryOk, true);
+    assert.equal(putRes.mirrorOk, true);
+
+    // Flip 1 byte in Primary
+    const corrupted = Buffer.from(primaryStore.get(digest)!);
+    corrupted[0] ^= 0xff;
+    primaryStore.set(digest, corrupted);
+
+    const read = await client.readVerifiedArtifact(digest, payload.byteLength);
+    assert.equal(read.source, 'mirror');
+    assert.equal(read.fallbackUsed, true);
+    assert.equal(read.data.equals(payload), true);
+  } finally {
+    if (prevPrimary === undefined) delete process.env.ARTIFACT_PRIMARY_URL;
+    else process.env.ARTIFACT_PRIMARY_URL = prevPrimary;
+    if (prevMirror === undefined) delete process.env.ARTIFACT_MIRROR_URL;
+    else process.env.ARTIFACT_MIRROR_URL = prevMirror;
+    await Promise.all([
+      new Promise<void>((r) => s1.close(() => r())),
+      new Promise<void>((r) => s2.close(() => r())),
+    ]);
+  }
 });

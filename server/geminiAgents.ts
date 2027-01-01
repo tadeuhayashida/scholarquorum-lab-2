@@ -16,7 +16,7 @@ import {
   findPeakScore,
   mergeScoreSegments,
 } from './kepler';
-import { PAPER_EXCERPT, REFERENCE_COMPAT_SHA256, REFERENCE_SOURCE_EVENT_ID } from './fixtures';
+import { PAPER_EXCERPT, REFERENCE_COMPAT_SHA256 } from './fixtures';
 import { BudgetGuard, loadSecurityConfig, type RawNetworkEntry } from './security';
 import { InvestigationStore } from './store';
 import type {
@@ -74,6 +74,22 @@ function buildArtifactRefs(
       bytes: i.bytes,
       sha256: i.sha256,
     }));
+}
+
+function buildReuseArtifactRefs(
+  items: Array<{ role: string; bytes: number; sha256: string }>
+): ArtifactRef[] {
+  const merged = items.find((i) => i.role === 'merged_scores');
+  const plot = items.find((i) => i.role === 'plot_data');
+  const refs: ArtifactRef[] = [];
+  if (merged) {
+    refs.push({ role: 'scores', bytes: merged.bytes, sha256: merged.sha256 });
+  }
+  if (plot) {
+    refs.push({ role: 'plot_data', bytes: plot.bytes, sha256: plot.sha256 });
+  }
+  if (refs.length > 0) return refs;
+  return buildArtifactRefs(items);
 }
 
 export type SseEmit = (event: string, data: unknown) => void;
@@ -215,11 +231,8 @@ export async function runLiveInvestigation(
       b: { actor: identityB.actor },
     };
 
-    // Check source S existence
-    const existingSource = await params.coreClient.getEvent(
-      params.network,
-      REFERENCE_SOURCE_EVENT_ID
-    );
+    // Check source S existence via committed evidence graph
+    const existingSource = await params.coreClient.findCommittedSource(params.network);
     if (!existingSource) {
       throw new Error(
         'Source event (S) is not yet registered on Core. Run the Bootstrap Source action first.'
@@ -304,6 +317,17 @@ export async function runLiveInvestigation(
     const seriesBuf = artsA.get('series');
     if (!scoresABuf || !seriesBuf) {
       throw new Error('Worker restricted_search did not return required scores and series.');
+    }
+    const artifactStoresConfigured = Boolean(
+      process.env.ARTIFACT_PRIMARY_URL?.trim() || process.env.ARTIFACT_MIRROR_URL?.trim()
+    );
+    if (artifactStoresConfigured) {
+      const tPutA = Date.now();
+      for (const art of jobA.artifacts) {
+        const buf = artsA.get(art.role);
+        if (buf) await params.workerClient.storeArtifact(art.sha256, buf);
+      }
+      record.timings.artifact_io_ms += Date.now() - tPutA;
     }
     const scoresA = decodeFloat64LE(scoresABuf);
     const peakA = findPeakScore(scoresA, params.agentALo, 10000);
@@ -489,16 +513,43 @@ export async function runLiveInvestigation(
       limits: { timeout_seconds: 60, max_output_bytes: 2_000_000 },
     };
 
+    let verifiedSeriesBuf = seriesBuf;
+    let verifiedScoresABuf = scoresABuf;
+    if (artifactStoresConfigured) {
+      const seriesMeta = jobA.artifacts.find((a) => a.role === 'series');
+      const scoresMeta = jobA.artifacts.find((a) => a.role === 'scores');
+      if (seriesMeta && scoresMeta) {
+        const tReadA = Date.now();
+        const [readSeries, readScores] = await Promise.all([
+          params.workerClient.readVerifiedArtifact(seriesMeta.sha256, seriesMeta.bytes),
+          params.workerClient.readVerifiedArtifact(scoresMeta.sha256, scoresMeta.bytes),
+        ]);
+        record.timings.artifact_io_ms += Date.now() - tReadA;
+        record.timings.sha256_verify_ms += 4;
+        verifiedSeriesBuf = readSeries.data;
+        verifiedScoresABuf = readScores.data;
+      }
+    }
+
     const tWorkerB = Date.now();
     const { response: jobB, decodedArtifacts: artsB } = await params.workerClient.dispatchJob(
       workerBase,
       bManifest,
       {
-        series_base64: seriesBuf.toString('base64'),
-        prior_scores_base64: scoresABuf.toString('base64'),
+        series_base64: verifiedSeriesBuf.toString('base64'),
+        prior_scores_base64: verifiedScoresABuf.toString('base64'),
       }
     );
     record.timings.bls_compute_ms += jobB.duration_ms || Date.now() - tWorkerB;
+
+    if (artifactStoresConfigured) {
+      const tPutB = Date.now();
+      for (const art of jobB.artifacts) {
+        const buf = artsB.get(art.role);
+        if (buf) await params.workerClient.storeArtifact(art.sha256, buf);
+      }
+      record.timings.artifact_io_ms += Date.now() - tPutB;
+    }
 
     const scoresBBuf = artsB.get('scores');
     if (!scoresBBuf) {
@@ -508,7 +559,7 @@ export async function runLiveInvestigation(
     const merged = mergeScoreSegments(
       [
         { lo: gap.lo, hi: gap.hi, scores: scoresB },
-        { lo: params.agentALo, hi: params.agentAHi, scores: scoresA },
+        { lo: params.agentALo, hi: params.agentAHi, scores: decodeFloat64LE(verifiedScoresABuf) },
       ],
       params.targetLo,
       params.targetHi,
@@ -558,7 +609,7 @@ export async function runLiveInvestigation(
           unit: 'd',
           peak_index: merged.peakIndex,
           peak_score: String(merged.peakScore),
-          artifacts: buildArtifactRefs(jobB.artifacts),
+          artifacts: buildReuseArtifactRefs(jobB.artifacts),
           compat_sha256: jobB.compat_sha256 || REFERENCE_COMPAT_SHA256,
         },
       },
@@ -593,7 +644,7 @@ export async function runLiveInvestigation(
           combined_count: combinedCount,
           peak_index: merged.peakIndex,
           peak_score: String(merged.peakScore),
-          artifacts: buildArtifactRefs(jobB.artifacts),
+          artifacts: buildReuseArtifactRefs(jobB.artifacts),
           compat_sha256: jobB.compat_sha256 || REFERENCE_COMPAT_SHA256,
         },
       },

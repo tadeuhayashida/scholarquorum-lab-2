@@ -272,6 +272,29 @@ export class CoreClient {
     return (await res.json()) as { event: EventEnvelope; receipt: Receipt };
   }
 
+  async findCommittedSource(
+    entry: RawNetworkEntry
+  ): Promise<{ event: EventEnvelope; receipt: Receipt } | null> {
+    const base = entry.base_url.replace(/\/+$/, '');
+    const res = await safeFetch(
+      `${base}/v1/graph`,
+      { method: 'GET', headers: { Accept: 'application/json' } },
+      this.getAllowlistOrigins(),
+      this.cfg.hostedDemo
+    );
+    if (!res.ok) {
+      throw new Error(`GET /v1/graph failed (${res.status}).`);
+    }
+    const graph = (await res.json()) as {
+      nodes?: Array<{ event_id?: string; type?: string }>;
+    };
+    const sourceNode = graph.nodes?.find(
+      (n) => n.type === 'source' && typeof n.event_id === 'string' && /^[0-9a-f]{64}$/.test(n.event_id)
+    );
+    if (!sourceNode?.event_id) return null;
+    return this.getEvent(entry, sourceNode.event_id);
+  }
+
   async findRuns(
     entry: RawNetworkEntry,
     params: { compat_sha256: string; lo: number; hi: number; height?: string }
@@ -295,9 +318,12 @@ export class CoreClient {
       throw new Error(`GET /v1/runs failed (${res.status}).`);
     }
     const data = (await res.json()) as
-      | { runs?: Array<{ event: EventEnvelope; receipt: Receipt }> }
+      | {
+          items?: Array<{ event: EventEnvelope; receipt: Receipt }>;
+          runs?: Array<{ event: EventEnvelope; receipt: Receipt }>;
+        }
       | Array<{ event: EventEnvelope; receipt: Receipt }>;
     if (Array.isArray(data)) return { runs: data };
-    return { runs: data.runs ?? [] };
+    return { runs: data.items ?? data.runs ?? [] };
   }
 }

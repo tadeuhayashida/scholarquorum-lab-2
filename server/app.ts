@@ -183,7 +183,9 @@ export function createApiRouter() {
         return;
       }
 
-      const existing = await coreClient.getEvent(network, REFERENCE_SOURCE_EVENT_ID);
+      const existing =
+        (await coreClient.findCommittedSource(network)) ??
+        (await coreClient.getEvent(network, REFERENCE_SOURCE_EVENT_ID));
       if (existing) {
         res.json({ status: 'already_registered', event: existing.event, receipt: existing.receipt });
         return;

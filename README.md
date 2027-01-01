@@ -34,14 +34,54 @@ Copy `.env.example` to `.env` for local self-hosted development or configure ser
 - `HOSTED_DEMO` (`true` enforces SSRF allowlist & blocks private/loopback IPs and redirects).
 - `MAX_INVESTIGATION_GEMINI_CALLS` (default `8`), `PROJECT_SOFT_CAP_USD` (`35`), `PROJECT_HARD_CAP_USD` (`40`).
 
+## Companion blockchain
+
+- **`scholarquorum-core` (Go + CometBFT v0.40.1, zero economic layer):** [github.com/tadeuhayashida/scholarquorum-core](https://github.com/tadeuhayashida/scholarquorum-core)
+
+## Companion Python Worker (`worker/`)
+
+The deterministic astronomy worker lives under [`worker/`](worker/) and is deployed separately from the Lab UI/Node server:
+- Python 3.12, Astropy `8.0.3`, NumPy `2.6.0`, FastAPI, Uvicorn (managed via `uv`).
+- Exposes `POST /v1/jobs` accepting closed declarative `kepler-bls-v1` manifests (`restricted_search`, `extend_grid`, `full_replay`).
+- Includes `worker/artifact_server.py` (content-addressed `GET`/`PUT /sha256/{digest}` store with immutability and SHA-256 verification).
+- Run locally: `cd worker && uv sync --frozen && uv run pytest -v`.
+
 ## Local Development & Tests
 
 ```bash
 npm install
-npm test          # Runs node:test suite verifying JCS, Ed25519 fixtures, digests, grid math, replay tolerance, manifest & SSRF guards
+npm test          # Runs node:test suite verifying JCS, Ed25519 fixtures, digests, grid math, replay tolerance, manifest, Core/Worker contracts & SSRF guards
 npm run dev       # Starts Express + Vite middleware on http://localhost:3000
 npm run build     # Builds production client bundle into dist/
+npm run start     # Runs production server (tsx server.ts serving dist/)
 npm run lint      # TypeScript check (tsc --noEmit)
+```
+
+One-command local full stack (4-node Core + Python worker + Primary/Mirror stores + Lab):
+
+```powershell
+$env:GEMINI_API_KEY = "..."   # Optional; omit for honest degraded/fixture mode
+.\deploy\local-fullstack.ps1 -CoreDir ..\scholarquorum-core
+```
+
+## Docker build
+
+```bash
+docker build -t scholarquorum-lab:local .
+docker build -t scholarquorum-worker:local ./worker
+```
+
+## GCP deployment (dry-run by default)
+
+Verify active GCP credits and billing mode first (planned ceiling: **US$40 gross spend** before credits). All scripts default to `DRY_RUN=1`:
+
+```bash
+PROJECT_ID=<your-gcp-project> CORE_BASE_URL=http://10.42.0.2:8080 \
+  CORE_CHAIN_ID=sq-demo-20270107-01 CORE_GENESIS_SHA256=<64-hex> \
+  CORE_DOMAIN=<32-hex> ./deploy/gcp/deploy-lab-and-worker.sh
+
+LAB_URL=https://sq-lab-xxxx.run.app ./deploy/gcp/verify-hosted.sh
+PROJECT_ID=<your-gcp-project> ./deploy/gcp/teardown-gcp.sh
 ```
 
 ## Security Safeguards

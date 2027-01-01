@@ -9,7 +9,7 @@ import { ServiceStatusBanner } from './components/ServiceStatusBanner';
 import { AgentLaunchPanel } from './components/AgentLaunchPanel';
 import { LiveRunStream } from './components/LiveRunStream';
 import { EvidenceGraphView } from './components/EvidenceGraphView';
-import { LightCurveComparison } from './components/LightCurveComparison';
+import { LightCurveComparison, type FoldedPoint } from './components/LightCurveComparison';
 import { MeasurementsPanel } from './components/MeasurementsPanel';
 import { TamperRejectionTester } from './components/TamperRejectionTester';
 import { ReceiptDrawer } from './components/ReceiptDrawer';
@@ -95,10 +95,108 @@ function buildNodesFromLiveInvestigation(inv: LiveInvestigation): DagNode[] {
       body: p.body,
       receipt_status: item.receipt.inclusion.status,
       result_anchor_height: item.receipt.inclusion.result_anchor_height,
-      block_id_hash: item.receipt.block_id.hash,
+      block_id_hash: item.receipt.block_id?.hash ?? '',
       event_index: item.receipt.event_index,
       chain_id: item.receipt.network.chain_id,
       genesis_sha256: item.receipt.network.genesis_sha256,
+    };
+  });
+}
+
+function decodePlotDataFloat64LE(buf: ArrayBuffer): FoldedPoint[] {
+  if (buf.byteLength % 16 !== 0) return [];
+  const view = new DataView(buf);
+  const count = buf.byteLength / 16;
+  const pts: FoldedPoint[] = [];
+  for (let i = 0; i < count; i++) {
+    const phase = view.getFloat64(i * 16, true);
+    const flux = view.getFloat64(i * 16 + 8, true);
+    if (Number.isFinite(phase) && Number.isFinite(flux)) {
+      pts.push({ phase, flux });
+    }
+  }
+  return pts;
+}
+
+interface CoreGraphResponse {
+  chain_id: string;
+  genesis_sha256: string;
+  height: string;
+  nodes: Array<{
+    event_id: string;
+    type: DagNode['type'];
+    actor: string;
+    operator: string;
+    height: string;
+    flagged: boolean;
+    flag_reasons?: string[];
+    summary?: Record<string, unknown>;
+  }>;
+  edges: Array<{
+    from: string;
+    to: string;
+    rel: string;
+  }>;
+}
+
+function buildNodesFromCoreGraph(graph: CoreGraphResponse): DagNode[] {
+  const keyMap = new Map<string, string>();
+  let runCount = 0;
+  for (const n of graph.nodes) {
+    let key = n.event_id.slice(0, 4);
+    if (n.type === 'source') key = 'S';
+    else if (n.type === 'run') {
+      key = runCount === 0 ? 'RA' : 'RB';
+      runCount += 1;
+    } else if (n.type === 'claim') key = 'CA';
+    else if (n.type === 'reuse') key = 'U';
+    else if (n.type === 'challenge') key = 'X';
+    else if (n.type === 'correction') key = 'K';
+    keyMap.set(n.event_id, key);
+  }
+
+  return graph.nodes.map((n) => {
+    const key = keyMap.get(n.event_id) ?? n.event_id.slice(0, 4);
+    const parents = graph.edges
+      .filter((e) => e.from === n.event_id)
+      .map((e) => ({ rel: e.rel, id: e.to, key: keyMap.get(e.to) ?? e.rel }));
+    const labelMap: Record<string, string> = {
+      S: 'Source (S)',
+      RA: 'Run A (RA)',
+      CA: 'Claim A (CA)',
+      RB: 'Run B (RB)',
+      U: 'Reuse (U)',
+      X: 'Challenge (X)',
+      K: 'Correction (K)',
+    };
+    const role =
+      n.type === 'source'
+        ? 'Bootstrap Publisher'
+        : key === 'RB' || key === 'U' || key === 'X' || key === 'K'
+          ? 'Agent B'
+          : 'Agent A';
+    return {
+      key,
+      height: Number(n.height) || 1,
+      label: labelMap[key] ?? `${n.type} (${key})`,
+      event_id: n.event_id,
+      tx_hash: '',
+      type: n.type,
+      actor_role: role,
+      actor: n.actor,
+      operator: n.operator,
+      request_id: '',
+      parents,
+      summary:
+        typeof n.summary?.statement === 'string'
+          ? n.summary.statement
+          : `${n.type} committed at H=${n.height}.`,
+      affected_by_correction: n.flagged,
+      is_contract_verified_fixture: false,
+      body: n.summary ?? {},
+      receipt_status: 'committed',
+      chain_id: graph.chain_id,
+      genesis_sha256: graph.genesis_sha256,
     };
   });
 }
@@ -121,8 +219,50 @@ export default function App() {
     text: string;
   } | null>(null);
   const [liveInvestigation, setLiveInvestigation] = useState<LiveInvestigation | null>(null);
+  const [liveCoreNodes, setLiveCoreNodes] = useState<DagNode[] | null>(null);
+  const [livePlotA, setLivePlotA] = useState<FoldedPoint[] | undefined>(undefined);
+  const [livePlotB, setLivePlotB] = useState<FoldedPoint[] | undefined>(undefined);
   const [replayResult, setReplayResult] = useState<ReplayResponse | null>(null);
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
+
+  const fetchLiveCoreGraph = useCallback(async (networkId: string) => {
+    try {
+      const res = await fetch(
+        `/api/core/v1/graph?network_id=${encodeURIComponent(networkId)}`
+      );
+      if (!res.ok) return null;
+      const graph = (await res.json()) as CoreGraphResponse;
+      if (!Array.isArray(graph.nodes) || graph.nodes.length === 0) return null;
+      const built = buildNodesFromCoreGraph(graph);
+      setLiveCoreNodes(built);
+      setHeightCursor(Math.max(...built.map((n) => n.height)));
+      return built;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const fetchLivePlotArtifacts = useCallback(
+    async (digestA: string, digestB: string) => {
+      try {
+        const [resA, resB] = await Promise.all([
+          fetch(`/api/artifacts/${digestA}?bytes=58128`),
+          fetch(`/api/artifacts/${digestB}?bytes=58128`),
+        ]);
+        if (resA.ok) {
+          const ptsA = decodePlotDataFloat64LE(await resA.arrayBuffer());
+          if (ptsA.length > 0) setLivePlotA(ptsA);
+        }
+        if (resB.ok) {
+          const ptsB = decodePlotDataFloat64LE(await resB.arrayBuffer());
+          if (ptsB.length > 0) setLivePlotB(ptsB);
+        }
+      } catch {
+        // Keep honest offline schematic if artifact store is unavailable.
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     let active = true;
@@ -135,20 +275,30 @@ export default function App() {
         ]);
         if (!active) return;
         if (hRes.ok) {
-          setHealth((await hRes.json()) as HealthReport);
+          const hJson = (await hRes.json()) as HealthReport;
+          setHealth(hJson);
+          if (hJson.services.artifact_primary.reachable || hJson.services.artifact_mirror.reachable) {
+            void fetchLivePlotArtifacts(
+              '3b98e54e4ce9a19ce5426754bd7073d32da92c2b2c2eb7d25d723bba70b8cca9',
+              'bf6c1bd5c62bc7b4a6ce0f5a1f58ddc4f582c15bc8b18f64828519e6c17dd76b'
+            );
+          }
         }
         if (nRes.ok) {
           const nJson = (await nRes.json()) as { networks: NetworkProfile[] };
           setNetworks(nJson.networks);
           if (nJson.networks.length > 0) {
             setSelectedNetworkId(nJson.networks[0].id);
+            if (nJson.networks[0].verified) {
+              void fetchLiveCoreGraph(nJson.networks[0].id);
+            }
           }
         }
         if (fRes.ok) {
           const fJson = (await fRes.json()) as FixturesBundle;
           setFixtures(fJson);
           if (fJson.offline_dag.length > 0) {
-            setHeightCursor(Math.max(...fJson.offline_dag.map((n) => n.height)));
+            setHeightCursor((prev) => prev || Math.max(...fJson.offline_dag.map((n) => n.height)));
           }
         }
       } finally {
@@ -159,27 +309,80 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [fetchLiveCoreGraph, fetchLivePlotArtifacts]);
 
-  const usingLiveGraph = Boolean(liveInvestigation && liveInvestigation.events.length > 0);
+  const usingLiveGraph = Boolean(
+    (liveInvestigation && liveInvestigation.events.length > 0) ||
+      (liveCoreNodes && liveCoreNodes.length > 0)
+  );
   const graphNodes: DagNode[] = useMemo(() => {
-    if (usingLiveGraph && liveInvestigation) {
+    if (liveInvestigation && liveInvestigation.events.length > 0) {
       return buildNodesFromLiveInvestigation(liveInvestigation);
     }
+    if (liveCoreNodes && liveCoreNodes.length > 0) {
+      return liveCoreNodes;
+    }
     return fixtures?.offline_dag ?? [];
-  }, [usingLiveGraph, liveInvestigation, fixtures]);
+  }, [liveInvestigation, liveCoreNodes, fixtures]);
 
-  const handleExploreVerified = useCallback(() => {
+  const handleSelectNode = useCallback(
+    async (node: DagNode) => {
+      setSelectedNode(node);
+      if (node.is_contract_verified_fixture || !usingLiveGraph || !selectedNetworkId) return;
+      if (node.tx_hash && node.request_id) return;
+      try {
+        const res = await fetch(
+          `/api/core/v1/events/${node.event_id}?network_id=${encodeURIComponent(selectedNetworkId)}`
+        );
+        if (!res.ok) return;
+        const detail = (await res.json()) as {
+          event: { payload: { request_id: string; body: Record<string, unknown> } };
+          receipt: {
+            tx_hash: string;
+            height: string;
+            event_index?: number;
+            block_id?: { hash: string };
+            inclusion: { status: DagNode['receipt_status']; result_anchor_height?: string };
+          };
+        };
+        setSelectedNode((prev) =>
+          prev && prev.event_id === node.event_id
+            ? {
+                ...prev,
+                tx_hash: detail.receipt.tx_hash,
+                request_id: detail.event.payload.request_id,
+                event_index: detail.receipt.event_index,
+                block_id_hash: detail.receipt.block_id?.hash ?? '',
+                receipt_status: detail.receipt.inclusion.status,
+                result_anchor_height: detail.receipt.inclusion.result_anchor_height,
+                body: detail.event.payload.body,
+              }
+            : prev
+        );
+      } catch {
+        // Keep summary node details visible if detail fetch fails.
+      }
+    },
+    [usingLiveGraph, selectedNetworkId]
+  );
+
+  const handleExploreVerified = useCallback(async () => {
+    const activeNet = networks.find((n) => n.id === selectedNetworkId);
+    let liveLoaded = usingLiveGraph;
+    if (activeNet?.verified) {
+      const built = await fetchLiveCoreGraph(activeNet.id);
+      if (built && built.length > 0) liveLoaded = true;
+    }
     const el = document.getElementById('evidence-graph');
     el?.scrollIntoView({ behavior: 'smooth' });
     setModeNotice({
       tone: 'info',
-      text: usingLiveGraph
+      text: liveLoaded
         ? 'Showing live committed events retrieved from scholarquorum-core.'
         : 'Showing bundled Reference fixture (offline — not a live run). Zero Gemini calls or compute were executed.',
     });
     setLiveAnnouncement('Scrolled to typed evidence graph.');
-  }, [usingLiveGraph]);
+  }, [networks, selectedNetworkId, usingLiveGraph, fetchLiveCoreGraph]);
 
   const handleBootstrapSource = useCallback(async () => {
     setIsBusy(true);
@@ -201,6 +404,7 @@ export default function App() {
             ? 'Source (S) is already committed and verified on Core.'
             : 'Source (S) signed server-side and committed to Core.',
       });
+      void fetchLiveCoreGraph(selectedNetworkId);
     } catch (err) {
       setModeNotice({
         tone: 'error',
@@ -209,7 +413,7 @@ export default function App() {
     } finally {
       setIsBusy(false);
     }
-  }, [selectedNetworkId, operator]);
+  }, [selectedNetworkId, operator, fetchLiveCoreGraph]);
 
   const handleStartLive = useCallback(async () => {
     setIsBusy(true);
@@ -290,7 +494,15 @@ export default function App() {
           } else if (evType === 'event_committed') {
             draft.events = [...draft.events, payload];
           } else if (evType === 'completed') {
-            setLiveInvestigation(payload as LiveInvestigation);
+            const completed = payload as LiveInvestigation;
+            setLiveInvestigation(completed);
+            const runEv = completed.events.find((e) => e.event.payload.type === 'run');
+            const reuseEv = completed.events.find((e) => e.event.payload.type === 'reuse');
+            const artA = (runEv?.event.payload.body?.artifacts as Array<{ role: string; sha256: string }> | undefined)?.find((a) => a.role === 'plot_data');
+            const artB = (reuseEv?.event.payload.body?.artifacts as Array<{ role: string; sha256: string }> | undefined)?.find((a) => a.role === 'plot_data');
+            if (artA && artB) {
+              void fetchLivePlotArtifacts(artA.sha256, artB.sha256);
+            }
             setModeNotice({
               tone: 'ok',
               text: 'Live Gemini investigation completed and committed to scholarquorum-core.',
@@ -393,12 +605,14 @@ export default function App() {
               heightCursor={heightCursor}
               onHeightChange={setHeightCursor}
               selectedEventId={selectedNode?.event_id ?? null}
-              onSelectNode={(n) => setSelectedNode(n)}
+              onSelectNode={(n) => void handleSelectNode(n)}
             />
 
             <LightCurveComparison
               benchmarks={fixtures.benchmarks}
-              hasLivePlotData={false}
+              hasLivePlotData={Boolean(livePlotA || livePlotB)}
+              livePointsA={livePlotA}
+              livePointsB={livePlotB}
             />
 
             <MeasurementsPanel
